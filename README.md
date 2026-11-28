@@ -9,6 +9,11 @@ The default build uses CPU submission and depends on a patched Thunderbolt core.
 
 The public Gufo-TP fork ports a decode optimization from the development runtime. Its benchmark notes describe where the custom transport was used. [Gufo-TP benchmark scope](https://github.com/Mythau/gufo-tp/blob/ar-peer-residual/docs/models/qwen3.8-flash-next/ar-peer-residual.md)
 
+## Intended future changes
+
+- **Lower decode latency.** Port the transport to Linux 7.4 and evaluate AMD IOMMU PerfOpt on supported integrated GPUs in identity domains. Measure USB4 transfer latency alongside time per decoded token to see whether the change helps the two-rank runtime. [Linux 7.4 IOMMU changes](https://github.com/torvalds/linux/commit/4da9dedf3fc59137fd86d664693776aa38cb97f5)
+- **Adapt the transport to the inference phase.** Explore two ways to switch settings between prefill and decode. The driver could use observed transfer sizes and queue depth to choose settings transparently, or the runtime could request a predefined profile through fixed hooks at phase boundaries. Either design must preserve ownership of in-flight buffers and coordinate changes that affect both peers.
+
 The original CiruStrixLink project follows below.
 
 ---

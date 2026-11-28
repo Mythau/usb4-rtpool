@@ -9,9 +9,12 @@ The default build uses CPU submission and depends on a patched Thunderbolt core.
 
 The public Gufo-TP fork ports a decode optimization from the development runtime. Its benchmark notes describe where the custom transport was used. [Gufo-TP benchmark scope](https://github.com/Mythau/gufo-tp/blob/ar-peer-residual/docs/models/qwen3.8-flash-next/ar-peer-residual.md)
 
-## Hardware benchmarks
+## Small-packet latency and bulk throughput
 
-With a 64-byte request and a 64-byte reply, the median warm round trip was **11.30 µs** on one USB4 cable and **12.68 µs** on the other. Striping 1 MiB messages across both cables averaged **101.35 Gbit/s** of simultaneous two-way payload throughput, with **51.09 Gbit/s** in one direction and **50.26 Gbit/s** in the other. These measurements used the two-host development stack. [Benchmark results and timing methods](rtpool/BENCHMARKS.md)
+- **Small-packet latency.** With a 64-byte request and a 64-byte reply, warm CPU round-trip latency was **11.30 µs median** on cable 0 (11.93 µs p99) and **12.68 µs median** on cable 1 (13.81 µs p99).
+- **Striped bulk throughput.** With 1 MiB messages striped across both cables, payload throughput averaged **51.09 Gbit/s** from A to B and **50.26 Gbit/s** from B to A simultaneously, for **101.35 Gbit/s full duplex**.
+
+Both benchmarks used the two-host development stack. [Benchmark results and timing methods](rtpool/BENCHMARKS.md)
 
 ## Intended future changes
 

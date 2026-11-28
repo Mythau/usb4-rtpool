@@ -1,8 +1,8 @@
-# USB4 transport benchmarks
+# USB4 small-packet latency and bulk throughput
 
 These measurements come from two AMD Strix Halo hosts running development versions of the USB4 transport in October and November 2026. The tables were recalculated from archived per-host samples, sender counters and a Gufo decode trace. The public build has been checked separately. [Public build and test scope](README.md)
 
-## Small transfers
+## Small-packet round-trip latency
 
 On October 28, the hosts took turns sending a 64-byte request and receiving a 64-byte reply with busy CPU polling and no bulk traffic. The two-cable case sent a separate request on each cable and waited for both replies. All times are warm round trips in microseconds, measured on the initiating host.
 

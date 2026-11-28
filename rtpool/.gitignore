@@ -1,0 +1,9 @@
+/build/
+/driver/.*.cmd
+/driver/.*.d
+/driver/*.ko
+/driver/*.mod
+/driver/*.mod.c
+/driver/*.o
+/driver/Module.symvers
+/driver/modules.order

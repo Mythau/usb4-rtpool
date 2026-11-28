@@ -2,3 +2,4 @@
 # Their diff-context prefixes and signatures are data, not source indentation.
 kernel/linux-7.2.2/*.patch -whitespace
 kernel/linux-7.2.2/LICENSES/** -whitespace
+rtpool/kernel/*.patch -whitespace

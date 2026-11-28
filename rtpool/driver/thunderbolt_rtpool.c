@@ -954,9 +954,13 @@ static int range_publish_locked(struct tbstream_dev *sdev, struct rtpool_range_t
     bitmap_set(sdev->range_busy,first_page,pages);ring->cons+=tx.nframes;
     spin_unlock_irqrestore(&sdev->zc_lock,flags);
     if (!defer) ret=tb_ring_enqueue_batch(ring->ring,&batch);
+#ifdef RTPOOL_GPU_TRIALS
     else if (tx.bytes==65536 && !tx.offset && tx.nframes==17)
         ret=tb_ring_arm_gpu64k(ring->ring,&batch,17*(tx.id-1));
     else ret=tb_ring_arm_gpu64(ring->ring,&batch,2*(tx.id-1));
+#else
+    else ret=-EOPNOTSUPP;
+#endif
     if(ret){
         spin_lock_irqsave(&sdev->zc_lock,flags);ring->cons-=tx.nframes;
         bitmap_clear(sdev->range_busy,first_page,pages);sdev->zc_counters.tx_enqueue_errors++;
@@ -976,6 +980,7 @@ static int tbstream_range_submit(struct tbstream_dev *sdev, void __user *arg)
     ret=range_publish_locked(sdev,tx,arg,false);
     mutex_unlock(&sdev->lock);return ret;
 }
+#ifdef RTPOOL_GPU_TRIALS
 /* Invoked under the exclusive endpoint mutex for the entire group. */
 struct series_context {
 	struct tbstream_dev *sdev;
@@ -1152,6 +1157,8 @@ out:
 	kfree(samples);
 	return ret;
 }
+
+#endif /* RTPOOL_GPU_TRIALS */
 
 static int tbstream_dev_zc_post_rx(struct tbstream_dev *sdev, u32 nframes, const struct rtpool_rx_release *lease)
 {
@@ -1839,8 +1846,14 @@ tbstream_dev_fops_ioctl(struct file *file, unsigned int cmd,
 	if (READ_ONCE(sdev->quarantined) || READ_ONCE(sdev->retired))
 		return -ESHUTDOWN;
 	switch (cmd) {
+#ifdef RTPOOL_GPU_TRIALS
     case RTPOOL_RTT:return rtt_run(sdev,uarg);
     case RTPOOL_SERIES:return series_run(sdev,uarg);
+#else
+    case RTPOOL_RTT:
+    case RTPOOL_SERIES:
+        return -EOPNOTSUPP;
+#endif
     case RTPOOL_RANGE_MODE:return tbstream_range_mode(sdev,uarg);
     case RTPOOL_RANGE_TX:return tbstream_range_submit(sdev,uarg);
     case RTPOOL_RANGE_REAP:return tbstream_dev_zc_reap(sdev,uarg,true);

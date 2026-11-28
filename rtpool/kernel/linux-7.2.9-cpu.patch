@@ -1,0 +1,638 @@
+Linux v7.2.9 CPU transport prerequisites
+
+Base: gregkh/linux 5fce161649b4d779d1b76d9fcd52dc77779774b8
+License: GPL-2.0-only
+
+The NHI ring and service API changes incorporate Jonathan Yates's strix-rdma
+work and the CiruStrixLink MSI-X rearm fix. The local changes add atomic batch
+enqueue and bounded direct completion collection. The ThunderboltIP ownership
+fix is Jonathan Yates's patch 8, adapted to the v7.2.9 setup and teardown code.
+Original authorship, sign-offs and the full mail series are retained in
+kernel/linux-7.2.2 at the root of this fork.
+
+--- a/drivers/thunderbolt/nhi.c
++++ b/drivers/thunderbolt/nhi.c
+@@ -47,6 +47,8 @@
+ 		bit += ring->nhi->hop_count;
+ 	return bit;
+ }
++
++static void ring_clear_msix(const struct tb_ring *ring);
+ 
+ static void nhi_mask_interrupt(struct tb_nhi *nhi, int mask, int ring)
+ {
+@@ -128,6 +130,14 @@
+ 			  ring->vector * 4);
+ 	}
+ 
++	/*
++	 * Non-auto-clear hosts can retain a ring's pending status after the
++	 * ring is stopped. Clear it after programming MSI-X routing but before
++	 * enabling a reused ring so its first completion can raise an edge.
++	 */
++	if (active && ring->irq > 0)
++		ring_clear_msix(ring);
++
+ 	old = ioread32(ring->nhi->iobase + reg);
+ 	if (active)
+ 		new = old | mask;
+@@ -143,10 +153,13 @@
+ 			 RING_TYPE(ring), ring->hop,
+ 			 str_enabled_disabled(active));
+ 
+-	if (active)
++	if (active) {
+ 		iowrite32(new, ring->nhi->iobase + reg);
+-	else
++		if (ring->irq > 0)
++			ioread32(ring->nhi->iobase + reg);
++	} else {
+ 		nhi_mask_interrupt(ring->nhi, mask, index);
++	}
+ }
+ 
+ /*
+@@ -226,6 +239,16 @@
+ 	return ring->head == ring->tail;
+ }
+ 
++static u32 ring_list_count(struct list_head *head)
++{
++	struct list_head *pos;
++	u32 count = 0;
++
++	list_for_each(pos, head)
++		count++;
++	return count;
++}
++
+ /*
+  * ring_write_descriptors() - post frames from ring->queue to the controller
+  *
+@@ -235,6 +258,8 @@
+ {
+ 	struct ring_frame *frame, *n;
+ 	struct ring_desc *descriptor;
++	u16 initial_head = ring->head;
++
+ 	list_for_each_entry_safe(frame, n, &ring->queue, list) {
+ 		if (ring_full(ring))
+ 			break;
+@@ -242,13 +267,27 @@
+ 		descriptor = &ring->descriptors[ring->head];
+ 		descriptor->phys = frame->buffer_phy;
+ 		descriptor->time = 0;
+-		descriptor->flags = RING_DESC_POSTED | RING_DESC_INTERRUPT;
++		descriptor->flags = RING_DESC_POSTED;
++		if (!(ring->flags & RING_FLAG_DIRECT_POLL) &&
++		    !(frame->flags & RING_FRAME_NO_INTERRUPT))
++			descriptor->flags |= RING_DESC_INTERRUPT;
+ 		if (ring->is_tx) {
+ 			descriptor->length = frame->size;
+ 			descriptor->eof = frame->eof;
+ 			descriptor->sof = frame->sof;
+ 		}
++		ring->descriptors_posted++;
+ 		ring->head = (ring->head + 1) % ring->size;
++		if (!(ring->flags & RING_FLAG_BATCH)) {
++			dma_wmb();
++			if (ring->is_tx)
++				ring_iowrite_prod(ring, ring->head);
++			else
++				ring_iowrite_cons(ring, ring->head);
++		}
++	}
++	if ((ring->flags & RING_FLAG_BATCH) && ring->head != initial_head) {
++		dma_wmb();
+ 		if (ring->is_tx)
+ 			ring_iowrite_prod(ring, ring->head);
+ 		else
+@@ -274,6 +313,7 @@
+ 	LIST_HEAD(done);
+ 
+ 	spin_lock_irqsave(&ring->lock, flags);
++	ring->work_runs++;
+ 
+ 	if (!ring->running) {
+ 		/*  Move all frames to done and mark them as canceled. */
+@@ -282,6 +322,11 @@
+ 		canceled = true;
+ 		goto invoke_callback;
+ 	}
++
++	/* Only the client collects a running direct-poll ring. Stop still
++	 * uses this worker to cancel every uncollected frame. */
++	if (ring->flags & RING_FLAG_DIRECT_POLL)
++		goto invoke_callback;
+ 
+ 	while (!ring_empty(ring)) {
+ 		if (!(ring->descriptors[ring->tail].flags
+@@ -296,6 +341,7 @@
+ 			frame->sof = ring->descriptors[ring->tail].sof;
+ 			frame->flags = ring->descriptors[ring->tail].flags;
+ 		}
++		ring->descriptors_completed++;
+ 		ring->tail = (ring->tail + 1) % ring->size;
+ 	}
+ 	ring_write_descriptors(ring);
+@@ -334,6 +380,93 @@
+ }
+ EXPORT_SYMBOL_GPL(__tb_ring_enqueue);
+ 
++/* Atomic ownership transfer, not a partial enqueue loop. */
++int tb_ring_enqueue_batch(struct tb_ring *ring, struct list_head *frames)
++{
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&ring->nhi->lock, flags);
++	spin_lock(&ring->lock);
++	if (ring->nhi->going_away)
++		ret = -ENODEV;
++	else if (!ring->running)
++		ret = -ESHUTDOWN;
++	else if (!(ring->flags & RING_FLAG_BATCH))
++		ret = -EINVAL;
++	else {
++		list_splice_tail_init(frames, &ring->queue);
++		ring_write_descriptors(ring);
++	}
++	spin_unlock(&ring->lock);
++	spin_unlock_irqrestore(&ring->nhi->lock, flags);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(tb_ring_enqueue_batch);
++
++/* Caller serializes this entire call, including callbacks, with stop/free.
++ * No IRQ worker harvests a running direct ring. Removal is checked before
++ * descriptor publication; no MMIO or payload mapping is exposed to userspace.
++ */
++int tb_ring_collect_direct(struct tb_ring *ring, unsigned int budget)
++{
++	struct ring_frame *frame;
++	unsigned long flags;
++	unsigned int n = 0;
++	int ret;
++	LIST_HEAD(done);
++
++	if (!budget || budget > 1024 || !(ring->flags & RING_FLAG_DIRECT_POLL))
++		return -EINVAL;
++	spin_lock_irqsave(&ring->nhi->lock, flags);
++	spin_lock(&ring->lock);
++	if (ring->nhi->going_away) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	if (!ring->running) {
++		ret = -ESHUTDOWN;
++		goto unlock;
++	}
++	while (n < budget && !ring_empty(ring)) {
++		struct ring_desc *desc = &ring->descriptors[ring->tail];
++
++		/* Descriptor flags are a bitfield. Read the completion indicator
++		 * before the DMA acquire barrier, then read the completed metadata. */
++		if (!(desc->flags & RING_DESC_COMPLETED))
++			break;
++		dma_rmb();
++		frame = list_first_entry(&ring->in_flight, typeof(*frame), list);
++		list_move_tail(&frame->list, &done);
++		if (!ring->is_tx) {
++			frame->size = desc->length;
++			frame->eof = desc->eof;
++			frame->sof = desc->sof;
++			frame->flags = desc->flags;
++		}
++		ring->descriptors_completed++;
++		ring->tail = (ring->tail + 1) % ring->size;
++		n++;
++	}
++	ring_write_descriptors(ring);
++	ret = n;
++unlock:
++	spin_unlock(&ring->lock);
++	spin_unlock_irqrestore(&ring->nhi->lock, flags);
++	while (!list_empty(&done)) {
++		frame = list_first_entry(&done, typeof(*frame), list);
++		list_del_init(&frame->list);
++		if (frame->callback)
++			frame->callback(ring, frame, false);
++	}
++	if (n)
++		wake_up(&ring->wait);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(tb_ring_collect_direct);
++
++
++
+ /**
+  * tb_ring_poll() - Poll one completed frame from the ring
+  * @ring: Ring to poll
+@@ -395,7 +528,7 @@
+ /* Both @nhi->lock and @ring->lock should be held */
+ static void __ring_interrupt(struct tb_ring *ring)
+ {
+-	if (!ring->running)
++	if (!ring->running || (ring->flags & RING_FLAG_DIRECT_POLL))
+ 		return;
+ 
+ 	if (ring->start_poll) {
+@@ -428,17 +561,26 @@
+ 
+ static void ring_clear_msix(const struct tb_ring *ring)
+ {
++	int index;
+ 	int bit;
+ 
+ 	if (ring->nhi->quirks & QUIRK_AUTO_CLEAR_INT)
+ 		return;
+ 
+-	bit = ring_interrupt_index(ring) & 31;
++	index = ring_interrupt_index(ring);
++	bit = index & 31;
+ 	if (ring->is_tx)
+ 		iowrite32(BIT(bit), ring->nhi->iobase + REG_RING_INT_CLEAR);
+ 	else
+ 		iowrite32(BIT(bit), ring->nhi->iobase + REG_RING_INT_CLEAR +
+ 			  4 * (ring->nhi->hop_count / 32));
++
++	/*
++	 * Flush the posted clear before ring work can run and a later
++	 * completion can reuse the same status bit without another MSI-X.
++	 */
++	ioread32(ring->nhi->iobase + REG_RING_INTERRUPT_BASE +
++		 index / 32 * 4);
+ }
+ 
+ irqreturn_t ring_msix(int irq, void *data)
+@@ -448,6 +590,7 @@
+ 	spin_lock(&ring->nhi->lock);
+ 	ring_clear_msix(ring);
+ 	spin_lock(&ring->lock);
++	ring->interrupts++;
+ 	__ring_interrupt(ring);
+ 	spin_unlock(&ring->lock);
+ 	spin_unlock(&ring->nhi->lock);
+@@ -701,7 +844,8 @@
+ 		ring_iowrite32options(ring, flags, 0);
+ 	}
+ 
+-	ring_interrupt_active(ring, true);
++	if (!(ring->flags & RING_FLAG_DIRECT_POLL))
++		ring_interrupt_active(ring, true);
+ 	ring->running = true;
+ err:
+ 	spin_unlock(&ring->lock);
+@@ -761,7 +905,8 @@
+ 			 RING_TYPE(ring), ring->hop);
+ 		goto err;
+ 	}
+-	ring_interrupt_active(ring, false);
++	if (!(ring->flags & RING_FLAG_DIRECT_POLL))
++		ring_interrupt_active(ring, false);
+ 
+ 	ring_iowrite32options(ring, 0, 0);
+ 	ring_iowrite64desc(ring, 0, 0);
+@@ -856,6 +1001,130 @@
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(tb_ring_throttling);
++
++/**
++ * tb_ring_get_stats() - Snapshot diagnostic ring progress
++ * @ring: Ring to snapshot
++ * @stats: Destination for the snapshot
++ *
++ * The snapshot holds the NHI lock followed by the ring lock, matching the
++ * interrupt path. It deliberately avoids the clear-on-read notification
++ * registers.
++ *
++ * Return: %0 on success, %-EINVAL for an invalid destination.
++ */
++int tb_ring_get_stats(struct tb_ring *ring, struct tb_ring_stats *stats)
++{
++	struct ring_desc *descriptor;
++	unsigned long flags;
++	u32 index, indices;
++	int interrupt;
++	int pm_ret;
++
++	if (!stats)
++		return -EINVAL;
++
++	memset(stats, 0, sizeof(*stats));
++	pm_ret = pm_runtime_get_if_active(ring->nhi->dev);
++	spin_lock_irqsave(&ring->nhi->lock, flags);
++	spin_lock(&ring->lock);
++
++	stats->descriptors_posted = ring->descriptors_posted;
++	stats->descriptors_completed = ring->descriptors_completed;
++	stats->interrupts = ring->interrupts;
++	stats->work_runs = ring->work_runs;
++	stats->kick_requests = ring->kick_requests;
++	stats->kick_pending = ring->kick_pending;
++	stats->size = ring->size;
++	stats->hop = ring->hop;
++	stats->head = ring->head;
++	stats->tail = ring->tail;
++	stats->queued = ring_list_count(&ring->queue);
++	stats->in_flight = ring_list_count(&ring->in_flight);
++	stats->interval_nsec = ring->interval_nsec;
++	stats->irq = ring->irq;
++	stats->vector = ring->vector;
++	stats->is_tx = ring->is_tx;
++	stats->running = ring->running;
++
++	if (!ring_empty(ring)) {
++		descriptor = &ring->descriptors[ring->tail];
++		stats->tail_flags = descriptor->flags;
++		if (stats->tail_flags & RING_DESC_COMPLETED)
++			dma_rmb();
++		stats->tail_length = descriptor->length;
++		stats->tail_eof = descriptor->eof;
++		stats->tail_sof = descriptor->sof;
++	}
++
++	if (pm_ret > 0 && ring->running && !ring->nhi->going_away) {
++		indices = ioread32(ring_desc_base(ring) + 8);
++		if (ring->is_tx) {
++			stats->hw_posted = indices >> 16;
++			stats->hw_completed = indices & GENMASK(15, 0);
++		} else {
++			stats->hw_posted = indices & GENMASK(15, 0);
++			stats->hw_completed = indices >> 16;
++		}
++		stats->options = ioread32(ring_options_base(ring));
++
++		interrupt = ring_interrupt_index(ring);
++		index = REG_RING_INTERRUPT_BASE + interrupt / 32 * 4;
++		stats->interrupt_enabled =
++			ioread32(ring->nhi->iobase + index) & BIT(interrupt % 32);
++		stats->hw_valid = true;
++	}
++
++	spin_unlock(&ring->lock);
++	spin_unlock_irqrestore(&ring->nhi->lock, flags);
++	if (pm_ret > 0)
++		pm_runtime_put_noidle(ring->nhi->dev);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(tb_ring_get_stats);
++
++/**
++ * tb_ring_kick() - Explicitly schedule normal ring completion work
++ * @ring: Ring whose work should be scheduled
++ *
++ * This diagnostic helper does not modify descriptors or interrupt state.
++ *
++ * Return: %0 when the running ring was kicked, %-ENODEV if the NHI is being
++ * removed, or %-ESHUTDOWN if the ring is stopped.
++ */
++int tb_ring_kick(struct tb_ring *ring)
++{
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&ring->nhi->lock, flags);
++	spin_lock(&ring->lock);
++	if (ring->nhi->going_away) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++	if (!ring->running) {
++		ret = -ESHUTDOWN;
++		goto out_unlock;
++	}
++
++	if (ring->flags & RING_FLAG_DIRECT_POLL) {
++		ret = -EOPNOTSUPP;
++		goto out_unlock;
++	}
++
++	ring->kick_requests++;
++	if (!ring_empty(ring) &&
++	    ring->descriptors[ring->tail].flags & RING_DESC_COMPLETED)
++		ring->kick_pending++;
++	schedule_work(&ring->work);
++
++out_unlock:
++	spin_unlock(&ring->lock);
++	spin_unlock_irqrestore(&ring->nhi->lock, flags);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(tb_ring_kick);
+ 
+ /**
+  * nhi_mailbox_cmd() - Send a command through NHI mailbox
+@@ -959,6 +1228,7 @@
+ 		}
+ 
+ 		spin_lock(&ring->lock);
++		ring->interrupts++;
+ 		__ring_interrupt(ring);
+ 		spin_unlock(&ring->lock);
+ 	}
+--- a/include/linux/thunderbolt.h
++++ b/include/linux/thunderbolt.h
+@@ -544,6 +544,12 @@
+  * @queue: Queue holding frames to be transferred over this ring
+  * @in_flight: Queue holding frames that are currently in flight
+  * @work: Interrupt work structure
++ * @descriptors_posted: Number of descriptors posted to the NHI
++ * @descriptors_completed: Number of completed descriptors harvested
++ * @interrupts: Number of interrupts observed for this ring
++ * @work_runs: Number of ring work executions
++ * @kick_requests: Number of explicit diagnostic kick requests
++ * @kick_pending: Kicks that found a completed tail descriptor
+  * @is_tx: Is the ring Tx or Rx
+  * @running: Is the ring running
+  * @irq: MSI-X irq number if the ring uses MSI-X. %0 otherwise.
+@@ -572,6 +578,12 @@
+ 	struct list_head queue;
+ 	struct list_head in_flight;
+ 	struct work_struct work;
++	u64 descriptors_posted;
++	u64 descriptors_completed;
++	u64 interrupts;
++	u64 work_runs;
++	u64 kick_requests;
++	u64 kick_pending;
+ 	bool is_tx:1;
+ 	bool running:1;
+ 	int irq;
+@@ -586,12 +598,74 @@
+ 	wait_queue_head_t wait;
+ };
+ 
++/**
++ * struct tb_ring_stats - Diagnostic snapshot of one NHI ring
++ * @descriptors_posted: Descriptors posted since allocation
++ * @descriptors_completed: Completed descriptors harvested by ring work
++ * @interrupts: Interrupts observed for this ring
++ * @work_runs: Ring work executions
++ * @kick_requests: Explicit diagnostic kick requests
++ * @kick_pending: Kicks that found a completed tail descriptor
++ * @size: Descriptor count
++ * @hop: Local NHI ring HopID
++ * @head: Software producer/head index
++ * @tail: Software consumer/tail index
++ * @hw_posted: NHI-visible posted-descriptor index
++ * @hw_completed: NHI-visible completed-descriptor index
++ * @queued: Frames waiting for descriptor space
++ * @in_flight: Frames owned by the NHI
++ * @tail_flags: Current software-tail descriptor flags
++ * @tail_length: Current software-tail descriptor length
++ * @tail_eof: Current software-tail descriptor EOF/PDF value
++ * @tail_sof: Current software-tail descriptor SOF/PDF value
++ * @options: Raw NHI ring options register
++ * @interval_nsec: Configured interrupt-throttling interval
++ * @irq: Linux MSI-X IRQ, or 0 for shared MSI
++ * @vector: MSI-X vector index
++ * @is_tx: Whether this is a transmit ring
++ * @running: Whether the ring is enabled
++ * @interrupt_enabled: Whether the ring interrupt mask bit is enabled
++ * @hw_valid: Whether the hardware register fields are valid
++ */
++struct tb_ring_stats {
++	u64 descriptors_posted;
++	u64 descriptors_completed;
++	u64 interrupts;
++	u64 work_runs;
++	u64 kick_requests;
++	u64 kick_pending;
++	u32 size;
++	s32 hop;
++	u32 head;
++	u32 tail;
++	u32 hw_posted;
++	u32 hw_completed;
++	u32 queued;
++	u32 in_flight;
++	u32 tail_flags;
++	u32 tail_length;
++	u32 tail_eof;
++	u32 tail_sof;
++	u32 options;
++	u32 interval_nsec;
++	s32 irq;
++	u32 vector;
++	bool is_tx;
++	bool running;
++	bool interrupt_enabled;
++	bool hw_valid;
++};
++
+ /* Leave ring interrupt enabled on suspend */
+ #define RING_FLAG_NO_SUSPEND	BIT(0)
+ /* Configure the ring to be in frame mode */
+ #define RING_FLAG_FRAME		BIT(1)
+ /* Enable end-to-end flow control */
+ #define RING_FLAG_E2E		BIT(2)
++/* Publish one CPU doorbell per descriptor batch. */
++#define RING_FLAG_BATCH		BIT(4)
++/* Client owns completion collection and serializes it with stop/free. */
++#define RING_FLAG_DIRECT_POLL	BIT(3)
+ 
+ struct ring_frame;
+ typedef void (*ring_cb)(struct tb_ring *, struct ring_frame *, bool canceled);
+@@ -613,6 +687,16 @@
+ 	RING_DESC_BUFFER_OVERRUN = 0x04,
+ 	RING_DESC_INTERRUPT = 0x8,
+ };
++
++/*
++ * Input flag for &struct ring_frame flags. If set when the frame is
++ * enqueued, no completion interrupt is requested for its descriptor.
++ * The client must make sure a later frame on the same ring requests an
++ * interrupt, otherwise completion of this frame may not be noticed
++ * until the ring is flushed or stopped. Cleared by the NHI on RX
++ * completion when the hardware descriptor flags are copied back.
++ */
++#define RING_FRAME_NO_INTERRUPT	BIT(11)
+ 
+ /**
+  * struct ring_frame - For use with ring_rx/ring_tx
+@@ -711,6 +795,14 @@
+ void tb_ring_poll_complete(struct tb_ring *ring);
+ 
+ int tb_ring_throttling(struct tb_ring *ring, unsigned int interval_nsec);
++int tb_ring_get_stats(struct tb_ring *ring, struct tb_ring_stats *stats);
++int tb_ring_kick(struct tb_ring *ring);
++/* Caller initializes frame lists and callback accounting before entry.
++ * Success consumes the list; failure leaves it untouched, no callbacks. */
++int tb_ring_enqueue_batch(struct tb_ring *ring, struct list_head *frames);
++/* Bounded harvest, callbacks before return, outside NHI/ring locks.
++ * Caller must serialize collections and stop/free, including callbacks. */
++int tb_ring_collect_direct(struct tb_ring *ring, unsigned int budget);
+ 
+ /**
+  * tb_ring_dma_device() - Return device used for DMA mapping
+--- a/drivers/net/thunderbolt/main.c
++++ b/drivers/net/thunderbolt/main.c
+@@ -162,6 +162,7 @@
+  *		    host
+  * @local_transmit_path: HopID we are using to send out packets
+  * @remote_transmit_path: HopID the other end is using to send packets to us
++ * @rx_hopid: Input HopID currently owned for @remote_transmit_path, or %0
+  * @connection_lock: Lock serializing access to @login_sent,
+  *		     @login_received and @transmit_path.
+  * @login_retries: Number of login retries currently done
+@@ -192,6 +193,7 @@
+ 	bool login_received;
+ 	int local_transmit_path;
+ 	int remote_transmit_path;
++	int rx_hopid;
+ 	struct mutex connection_lock;
+ 	int login_retries;
+ 	struct delayed_work login_work;
+@@ -364,6 +366,15 @@
+ 
+ 	ring->cons = 0;
+ 	ring->prod = 0;
++}
++
++static void tbnet_release_rx_hopid(struct tbnet *net)
++{
++	if (!net->rx_hopid)
++		return;
++
++	tb_xdomain_release_in_hopid(net->xd, net->rx_hopid);
++	net->rx_hopid = 0;
+ }
+ 
+ static void tbnet_tear_down(struct tbnet *net, bool send_logout)
+@@ -409,7 +420,7 @@
+ 		tbnet_free_buffers(&net->rx_ring);
+ 		tbnet_free_buffers(&net->tx_ring);
+ 
+-		tb_xdomain_release_in_hopid(net->xd, net->remote_transmit_path);
++		tbnet_release_rx_hopid(net);
+ 		net->remote_transmit_path = 0;
+ 	}
+ 
+@@ -654,12 +665,14 @@
+ 
+ 	ret = tb_xdomain_alloc_in_hopid(net->xd, net->remote_transmit_path);
+ 	if (ret != net->remote_transmit_path) {
+-		netdev_err(net->dev, "failed to allocate Rx HopID\n");
++		netdev_err(net->dev, "failed to allocate Rx HopID %d, got %d\n",
++			   net->remote_transmit_path, ret);
+ 		if (ret >= 0)
+ 			tb_xdomain_release_in_hopid(net->xd, ret);
+ 		tbnet_connect_failed(net);
+ 		return;
+ 	}
++	net->rx_hopid = ret;
+ 
+ 	/* Both logins successful so enable the rings, high-speed DMA
+ 	 * paths and start the network device queue.
+@@ -701,7 +714,7 @@
+ err_stop_rings:
+ 	tb_ring_stop(net->rx_ring.ring);
+ 	tb_ring_stop(net->tx_ring.ring);
+-	tb_xdomain_release_in_hopid(net->xd, net->remote_transmit_path);
++	tbnet_release_rx_hopid(net);
+ 	tbnet_connect_failed(net);
+ }
+ 

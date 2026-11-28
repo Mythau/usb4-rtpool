@@ -5,7 +5,11 @@
 
 The two-rank Qwen development runtime uses this Linux driver to exchange GPU-buffer ranges across two USB4 cables. Each cable carries two ring pairs. The CPU submits work, the hardware transfers the payload, and userspace releases receive buffers after consumption.
 
-The kernel module, ioctl definitions and C++17 channel interface are in [rtpool](rtpool/). The [channel contract](rtpool/docs/channel.txt) describes routing, buffer ownership and paired shutdown. The original CiruStrixLink project follows below.
+The default build uses CPU submission and depends on a patched Thunderbolt core. The core, transport module and hardware-free channel tests built on Linux 7.2.9. Two-host transfers and model inference on this public build are untested. [Build instructions and checks](rtpool/README.md) · [Source history and licenses](rtpool/NOTICE.md)
+
+The public Gufo-TP fork ports a decode optimization from the development runtime. Its benchmark notes describe where the custom transport was used. [Gufo-TP benchmark scope](https://github.com/Mythau/gufo-tp/blob/ar-peer-residual/docs/models/qwen3.8-flash-next/ar-peer-residual.md)
+
+The original CiruStrixLink project follows below.
 
 ---
 

@@ -1,0 +1,133 @@
+Unified dual-cable channel, wire version 0x554402
+
+The channel uses both ring pairs on both USB4 cables for payload. Each flow has
+one priority: urgent or bulk. The default bulk publication limit is 128 KiB per
+ring (512 KiB across four rings), in 64 KiB chunks. In shared priority mode new urgent work pauses
+further bulk submission at a chunk boundary. Already submitted DMA finishes.
+Strict priority can starve bulk; there is no hard latency guarantee.
+
+Caller and lifetime contract
+
+Configure matching flow IDs/priorities and opposite ranks (0/1) on both peers.
+Bind all four paths to the same peer session. Their per-path epochs are checked
+by RangeQueue. Paths must be empty and exclusively owned by this channel; never
+reset/reopen an individual path while the logical channel is live.
+
+All four paths persistently import the same 4 MiB TX DMA-BUF window. Their RX
+windows are separate 4 MiB ranges in a different exporter. Channel construction
+checks file identities and ranges before prepost/enable. Prevent physical TX/RX
+aliasing through separate exports: file identity alone cannot detect that case.
+The top four TX pages [4177920, 4194304) are immutable control source bytes,
+initialized before traffic. Caller data must lie below them. Maximum logical
+message size is 2 MiB; there is no tensor payload staging copy.
+
+Select ChannelConfig.layout when opening both peers. The ordinary submission
+call is reserve(flow, offset, bytes). Flow priority and layout determine routing.
+
+  bulk             Stripe bulk messages over both cables. Only bulk is accepted.
+  shared_priority  Stripe bulk; place each urgent message on an eligible whole
+                   cable. The chunk-boundary priority rule applies (default).
+  split            Send every urgent flow on urgent_cable (0 by default, or 1)
+                   and every bulk flow on the other cable. Each class can publish
+                   while the other waits on DMA or credits. Both peers must use
+                   the same cable numbering and layout. Progress tokens always
+                   run on all four rings. A one-byte message uses a whole cable.
+
+The explicit-route overload remains available. Split and bulk validate the
+route before reserving source pages and when receiving a new message. A caller
+can configure dormant urgent flows in bulk mode; submitting one is an error.
+The configured layout is the session default. A shared_priority session also
+accepts reserve(flow, offset, bytes, ChannelLayout::split), ::bulk or
+::shared_priority for a particular transfer. Split uses the configured
+urgent_cable. Fixed split/bulk sessions reject other layout requests before
+reserving any pages. ChannelMode still pins an individual route; it does not
+request a topology change. Request bulk throughput on a bulk flow.
+
+Each TX direction arbitrates independently. ready(id) establishes FIFO order;
+a producer still filling its reservation holds no topology. The first ready
+request selects the layout. Compatible work can run concurrently and ordinary
+unconstrained work inherits an explicitly held layout where possible. The
+first conflict closes admission to later arrivals, including requests matching
+the current layout. When its admitted transfers finish local DMA (ANN and every
+fragment), the next FIFO request selects the layout. No completion poll or
+remote consumer release is needed for handoff. Cancellation before ANN removes
+that request from arbitration. Tokens and RX continue throughout.
+With no explicit request to honor, use the session default (normally bulk plus
+urgent on shared rings). Flow ordering and urgent chunk-boundary priority apply
+within the selected topology; priority cannot jump a queued topology change.
+This arbitrates the local transmitter only; peers do not negotiate a global
+two-direction lock, and a hardware stall can hold up the FIFO.
+
+reserve(flow, offset, bytes, mode) acquires source pages before the producer
+writes. Zero means bounded backpressure. The caller partitions enough source
+space for urgent data; queue priority cannot free a bulk producer's reservation.
+After producer completion and visibility, ready(id) publishes the request. FIFO
+within a flow means readiness publication order, not reservation order. The
+caller may cancel a ready request only before its announcement is accepted;
+active producer writes and uncertain/in-flight DMA are never cancelled/reused.
+
+poll_complete() is a one-shot local send completion: the announcement and every
+accepted payload fragment have terminal DMA completion. Only then can the source
+be reused. poll_receive() delivers the remote logical message only after matching
+announcement, complete validated coverage, and per-flow ordering. spans() gives
+arrival-order scatter spans with logical offsets, not a contiguous tensor. The
+caller holds the receive until its CPU/GPU consumer actually finishes, then calls
+release(). Delivery order does not promise GPU consumer completion order.
+
+Routing, admission and physical credits
+
+Whole0/whole1 use only their specified cable; a multi-chunk message alternates
+between that cable's pairs. Striped messages split between cables and distribute
+chunks across both pairs on each cable. Automatic mode chooses an eligible whole
+cable. Tiny whole messages use one pair, tiny striped messages one per cable.
+
+Each ring has virtual capacity budgets of 512 bulk and 480 urgent frames, plus
+slack for progress control. Before sending anything the channel reserves the
+entire deterministic message footprint on every used path, including headers,
+unaligned source geometry and its two-frame announcement. The receiver charges
+the same complete plan exactly once on first observation, which may be a data
+fragment arriving before its announcement on another path. Tagged fragments
+carry message/flow/sequence, total size, logical offset and resolved route.
+Duplicate, stale, overlapping or inconsistent extents poison the session.
+
+There is no per-fragment grant round trip. Ready urgent work without enough
+credit cannot block an already-reserved bulk message from finishing; doing so
+could prevent the very FIFO repost that restores credit. Per-ring accepted bulk
+bytes remain separately bounded. set_bulk_window() changes that limit only at
+an application-empty boundary, in multiples of the current bulk chunk.
+
+Bulk tuning is local TX policy. At open, set ChannelConfig.bulk_chunk_bytes
+and .bulk_window (bytes per ring), or call e.g. set_bulk_tuning(32768, 98304)
+on a drained, unsealed channel. Both values change together or neither does.
+Choose a 32, 64, 128 or 256 KiB bulk chunk, and a per-ring window of one or
+more whole chunks up to 1 MiB. Smaller chunks give more submission boundaries;
+a smaller window limits previously submitted bulk. Neither preempts DMA.
+Defaults remain 64/128 KiB. Urgent messages retain their existing geometry.
+Both peers need this userspace library for nondefault chunks, but each sender
+can tune independently: two bits of the route field on ANN and DATA describe
+bulk geometry (0=64, 1=32, 2=128, 3=256 KiB, in bits 3:2). Default packets
+are unchanged. No kernel parameter, reload or DMA re-registration is required.
+For channel-perf, qualify.py --bulk-chunk-kib 32 --bulk-window-kib 96
+exercises this example; omit both flags for the original window sweep.
+
+Four independent per-ring tokens carry cumulative bulk/urgent credit returns.
+Return is valid only after the receiver's FIFO RELEASE ioctl succeeds, not at
+consumer release or local TX completion. Returned frames must be monotonic and
+cannot exceed frames actually published. One token uses two frames; token send
+authority transfers only after that token lease physically reposts. Thus maximum
+promised occupancy is 512 + 480 + 2 = 994 frames per ring, below 1024. Token
+updates coalesce at 64 returned frames or a 250 us idle hold deadline; the owner
+must keep progressing the channel. A held consumer can delay its own FIFO's
+credit refresh without transferring authority or blocking other tokens.
+
+Shutdown and failure
+
+application_empty() means application TX, RX assemblies and promised RX frames
+are drained; it does not stop token traffic. First prove paired application
+counts complete and producers/consumers quiescent. Then begin_drain() seals new
+reservations/readiness. Continue progress()/dispatch_one() until empty(): rank0
+sends STOP after both drain requests; rank1 reposts STOP, sends one terminal ACK,
+and rank0 reposts that ACK without responding. All four handshakes and local
+control TX completions must finish before the paired barrier and checked path
+retirement. On uncertain submission/reap/teardown, retain all involved paths and
+exporter allocations. There is no automatic replay, failover or forced unload.

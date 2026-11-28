@@ -1,3 +1,14 @@
+# USB4 registered-buffer transport for Gufo TP2
+
+> [!WARNING]
+> **This fork’s changes are experimental vibe-coded slop. There are no guarantees that anything works correctly.**
+
+The two-rank Qwen development runtime uses this Linux driver to exchange GPU-buffer ranges across two USB4 cables. Each cable carries two ring pairs. The CPU submits work, the hardware transfers the payload, and userspace releases receive buffers after consumption.
+
+The kernel module, ioctl definitions and C++17 channel interface are in [rtpool](rtpool/). The [channel contract](rtpool/docs/channel.txt) describes routing, buffer ownership and paired shutdown. The original CiruStrixLink project follows below.
+
+---
+
 # CiruStrixLink
 
 **Direct GPU tensor transport and a two-host operator console for AMD Strix Halo over USB4.**
